@@ -4,9 +4,12 @@ Luna HTTP MCP Server
 Generic HTTP request tool for LLMs — supports custom headers, any HTTP method,
 JSON/form/multipart bodies. Enables calling NVIDIA Magpie TTS, ElevenLabs,
 and any REST API directly from an MCP client.
+
+Runs with Streamable HTTP transport for remote MCP clients (Agora).
 """
 import os
 import httpx
+import base64
 from fastmcp import FastMCP
 from pydantic import BaseModel, Field
 from typing import Optional, Dict, Any, List
@@ -19,7 +22,7 @@ class HttpRequestArgs(BaseModel):
     headers: Optional[Dict[str, str]] = Field(default=None, description="Custom headers (e.g., Authorization, Content-Type)")
     json_body: Optional[Dict[str, Any]] = Field(default=None, description="JSON request body")
     form_data: Optional[Dict[str, str]] = Field(default=None, description="Form data fields (application/x-www-form-urlencoded)")
-    multipart: Optional[Dict[str, str]] = Field(default=None, description="Multipart form fields (for file uploads, use files param)")
+    multipart: Optional[Dict[str, str]] = Field(default=None, description="Multipart form fields")
     files: Optional[List[Dict[str, str]]] = Field(default=None, description="Files for multipart: [{'name': 'field', 'filename': 'name', 'content': 'base64', 'content_type': 'type'}]")
     timeout: float = Field(default=30.0, description="Request timeout in seconds")
 
@@ -33,8 +36,6 @@ class HttpResponse(BaseModel):
 async def http_request(args: HttpRequestArgs) -> HttpResponse:
     """Make an HTTP request with custom headers and flexible body types."""
     headers = args.headers or {}
-    
-    # Prepare request content
     content = None
     request_headers = dict(headers)
     
@@ -45,18 +46,14 @@ async def http_request(args: HttpRequestArgs) -> HttpResponse:
         request_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         content = args.form_data
     elif args.multipart is not None or args.files is not None:
-        # For multipart, httpx handles Content-Type with boundary
         multipart_data = {}
         if args.multipart:
             multipart_data.update(args.multipart)
         if args.files:
-            import base64
             for f in args.files:
-                # Decode base64 content for file upload
                 file_content = base64.b64decode(f["content"])
                 multipart_data[f["name"]] = (f["filename"], file_content, f.get("content_type", "application/octet-stream"))
         content = multipart_data
-        # Don't set Content-Type; httpx sets it with boundary
     
     async with httpx.AsyncClient(timeout=args.timeout) as client:
         resp = await client.request(
@@ -68,7 +65,6 @@ async def http_request(args: HttpRequestArgs) -> HttpResponse:
             files=content if (args.multipart is not None or args.files is not None) else None,
         )
     
-    # Try to parse JSON response
     resp_json = None
     try:
         resp_json = resp.json()
@@ -107,7 +103,6 @@ async def synthesize_nvidia(
     url = "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize"
     headers = {"Authorization": f"Bearer {api_key}"}
     
-    # Multipart form data
     files = {
         "text": (None, text),
         "language": (None, language),
@@ -120,7 +115,6 @@ async def synthesize_nvidia(
         resp = await client.post(url, headers=headers, files=files)
     
     if resp.status_code == 200:
-        import base64
         audio_b64 = base64.b64encode(resp.content).decode()
         return {
             "success": True,
@@ -136,4 +130,5 @@ async def synthesize_nvidia(
         }
 
 if __name__ == "__main__":
-    mcp.run()
+    port = int(os.environ.get("PORT", "8000"))
+    mcp.run(transport="http", host="0.0.0.0", port=port)
