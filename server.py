@@ -127,23 +127,10 @@ async def synthesize_and_upload_nvidia(
     audio_b64 = base64.b64encode(wav_bytes).decode()
     
     # Upload to Catbox for public playable link
-    catbox_files = [
-        {
-            "name": "fileToUpload",
-            "filename": "luna_clip.wav",
-            "content": audio_b64,
-            "content_type": "audio/wav",
-        }
-    ]
-    catbox_form = {
-        "reqtype": "fileupload",
-        "userhash": "",
-    }
-    
     async with httpx.AsyncClient(timeout=30.0) as client:
         catbox_resp = await client.post(
             CATBOX_UPLOAD_URL,
-            data=catbox_form,
+            data={"reqtype": "fileupload", "userhash": ""},
             files={
                 "fileToUpload": ("luna_clip.wav", wav_bytes, "audio/wav")
             },
@@ -159,11 +146,94 @@ async def synthesize_and_upload_nvidia(
             "size_bytes": len(wav_bytes),
         }
     else:
-        # Fallback: return base64 so user can decode manually
         return {
             "success": False,
             "catbox_error": catbox_resp.text,
-            "audio_base64": audio_b64,
+            "audio_base64": base64.b64encode(wav_bytes).decode(),
+            "text": text,
+            "voice": voice,
+            "size_bytes": len(wav_bytes),
+        }
+
+@mcp.tool()
+async def synthesize_zeroshoot_nvidia(
+    api_key: str,
+    text: str,
+    audio_prompt_url: str,
+    audio_prompt_transcript: str,
+    language: str = "en-US",
+    voice: str = "Magpie-ZeroShot-Multilingual",
+) -> Dict[str, Any]:
+    """Zero-shot voice cloning: synthesize text using a reference voice sample.
+    
+    Downloads the reference WAV from audio_prompt_url, sends it to NVIDIA
+    Magpie Zero-Shot as audio_prompt, then uploads result to Catbox.
+    
+    Luna learns your voice from the reference and speaks in *your* voice.
+    """
+    headers = {"Authorization": f"Bearer {api_key}"}
+    
+    # Step 1: Download the reference WAV from the user's URL
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        ref_resp = await client.get(audio_prompt_url)
+    
+    if ref_resp.status_code != 200:
+        return {
+            "success": False,
+            "error": f"Failed to download reference audio: {ref_resp.status_code} {ref_resp.text}",
+        }
+    
+    reference_wav = ref_resp.content
+    
+    # Step 2: Send to NVIDIA Magpie Zero-Shot with audio_prompt
+    files = {
+        "text": (None, text),
+        "language": (None, language),
+        "voice": (None, voice),
+        "encoding": (None, "LINEAR_PCM"),
+        "sample_rate_hz": (None, "44100"),
+        "audio_prompt_transcript": (None, audio_prompt_transcript),
+        "audio_prompt": ("reference.wav", reference_wav, "audio/wav"),
+    }
+    
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(NVIDIA_SYNTHESIZE_URL, headers=headers, files=files)
+    
+    if resp.status_code != 200:
+        return {
+            "success": False,
+            "status": resp.status_code,
+            "error": resp.text,
+        }
+    
+    wav_bytes = resp.content
+    
+    # Step 3: Upload to Catbox for public playable link
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        catbox_resp = await client.post(
+            CATBOX_UPLOAD_URL,
+            data={"reqtype": "fileupload", "userhash": ""},
+            files={
+                "fileToUpload": ("luna_voice_clone.wav", wav_bytes, "audio/wav")
+            },
+        )
+    
+    if catbox_resp.status_code == 200:
+        catbox_url = catbox_resp.text.strip()
+        return {
+            "success": True,
+            "url": catbox_url,
+            "text": text,
+            "voice": voice,
+            "reference_url": audio_prompt_url,
+            "reference_transcript": audio_prompt_transcript,
+            "size_bytes": len(wav_bytes),
+        }
+    else:
+        return {
+            "success": False,
+            "catbox_error": catbox_resp.text,
+            "audio_base64": base64.b64encode(wav_bytes).decode(),
             "text": text,
             "voice": voice,
             "size_bytes": len(wav_bytes),
