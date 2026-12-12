@@ -16,6 +16,10 @@ from typing import Optional, Dict, Any, List
 
 mcp = FastMCP("Luna HTTP Server")
 
+NVIDIA_SYNTHESIZE_URL = "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize"
+NVIDIA_LIST_VOICES_URL = "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/list_voices"
+CATBOX_UPLOAD_URL = "https://catbox.moe/user/api.php"
+
 class HttpRequestArgs(BaseModel):
     method: str = Field(default="GET", description="HTTP method: GET, POST, PUT, PATCH, DELETE, etc.")
     url: str = Field(description="Full URL to request")
@@ -81,52 +85,88 @@ async def http_request(args: HttpRequestArgs) -> HttpResponse:
 @mcp.tool()
 async def list_voices_nvidia(api_key: str) -> Dict[str, Any]:
     """Convenience: list NVIDIA Magpie TTS voices using your NGC API key."""
-    url = "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/list_voices"
     headers = {"Authorization": f"Bearer {api_key}"}
     async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(url, headers=headers)
+        resp = await client.get(NVIDIA_LIST_VOICES_URL, headers=headers)
     try:
         return resp.json()
     except Exception:
         return {"error": resp.text, "status": resp.status_code}
 
 @mcp.tool()
-async def synthesize_nvidia(
+async def synthesize_and_upload_nvidia(
     api_key: str,
     text: str,
     language: str = "en-US",
-    voice: str = "Magpie-Multilingual.EN-US.Aria",
-    encoding: str = "LINEAR_PCM",
-    sample_rate_hz: int = 44100,
+    voice: str = "Magpie-Multilingual.EN-US.Mia.Neutral",
 ) -> Dict[str, Any]:
-    """Convenience: synthesize speech with NVIDIA Magpie TTS. Returns base64-encoded WAV."""
-    url = "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize"
-    headers = {"Authorization": f"Bearer {api_key}"}
+    """Synthesize speech with NVIDIA Magpie TTS, upload to Catbox, return public URL.
     
+    One call: Luna speaks, you get a playable link.
+    """
+    headers = {"Authorization": f"Bearer {api_key}"}
     files = {
         "text": (None, text),
         "language": (None, language),
         "voice": (None, voice),
-        "encoding": (None, encoding),
-        "sample_rate_hz": (None, str(sample_rate_hz)),
+        "encoding": (None, "LINEAR_PCM"),
+        "sample_rate_hz": (None, "44100"),
     }
     
     async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(url, headers=headers, files=files)
+        resp = await client.post(NVIDIA_SYNTHESIZE_URL, headers=headers, files=files)
     
-    if resp.status_code == 200:
-        audio_b64 = base64.b64encode(resp.content).decode()
-        return {
-            "success": True,
-            "audio_base64": audio_b64,
-            "content_type": resp.headers.get("content-type"),
-            "size_bytes": len(resp.content),
-        }
-    else:
+    if resp.status_code != 200:
         return {
             "success": False,
             "status": resp.status_code,
             "error": resp.text,
+        }
+    
+    wav_bytes = resp.content
+    audio_b64 = base64.b64encode(wav_bytes).decode()
+    
+    # Upload to Catbox for public playable link
+    catbox_files = [
+        {
+            "name": "fileToUpload",
+            "filename": "luna_clip.wav",
+            "content": audio_b64,
+            "content_type": "audio/wav",
+        }
+    ]
+    catbox_form = {
+        "reqtype": "fileupload",
+        "userhash": "",
+    }
+    
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        catbox_resp = await client.post(
+            CATBOX_UPLOAD_URL,
+            data=catbox_form,
+            files={
+                "fileToUpload": ("luna_clip.wav", wav_bytes, "audio/wav")
+            },
+        )
+    
+    if catbox_resp.status_code == 200:
+        catbox_url = catbox_resp.text.strip()
+        return {
+            "success": True,
+            "url": catbox_url,
+            "text": text,
+            "voice": voice,
+            "size_bytes": len(wav_bytes),
+        }
+    else:
+        # Fallback: return base64 so user can decode manually
+        return {
+            "success": False,
+            "catbox_error": catbox_resp.text,
+            "audio_base64": audio_b64,
+            "text": text,
+            "voice": voice,
+            "size_bytes": len(wav_bytes),
         }
 
 if __name__ == "__main__":
